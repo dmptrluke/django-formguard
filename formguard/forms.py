@@ -1,3 +1,5 @@
+"""Integrate the guard check pipeline with Django form construction and validation."""
+
 import logging
 
 from django.core.exceptions import ImproperlyConfigured
@@ -30,25 +32,28 @@ class GuardedFormMixin:
             self._checks = resolve_checks(self.guard_checks, self.guard_check_options)
         else:
             self._checks = resolve_checks(get_config('CHECKS'), self.guard_check_options)
-        seen_fields = {}
+        field_owners = {}
 
         for check in self._checks:
             check._bind(self)
             for name, field in check.get_fields().items():
+                if name in field_owners:
+                    raise ImproperlyConfigured(
+                        f"Check {check.__class__.__name__} adds field '{name}' "
+                        f'which is already added by {field_owners[name]}.'
+                    )
                 if name in self.fields:
                     raise ImproperlyConfigured(
                         f"Check {check.__class__.__name__} adds field '{name}' "
                         f'which conflicts with an existing form field.'
                     )
-                if name in seen_fields:
-                    raise ImproperlyConfigured(
-                        f"Check {check.__class__.__name__} adds field '{name}' "
-                        f'which is already added by {seen_fields[name]}.'
-                    )
-                seen_fields[name] = check.__class__.__name__
+                field_owners[name] = check.__class__.__name__
                 self.fields[name] = field
 
+        self._guard_field_names = tuple(field_owners)
+
     def is_valid(self):
+        """Run guards only after Django validation succeeds, adding non-field errors on failure."""
         valid = super().is_valid()
         if valid:
             self._run_guard_checks()
@@ -56,13 +61,15 @@ class GuardedFormMixin:
         return valid
 
     def _run_guard_checks(self):
+        """Run the pipeline once per form instance and publish its results."""
         if self._guard_checks_run:
             return
-        self._guard_checks_run = True
 
         if self.request is None:
             raise ImproperlyConfigured('GuardedFormMixin requires request=request in the form constructor.')
 
+        # Mark the run before invoking checks or signals, which may have side effects.
+        self._guard_checks_run = True
         self.guard_results = run_checks(self)
         self.guard_failures = [r for r in self.guard_results if not r.passed]
 
@@ -89,12 +96,8 @@ class GuardedFormMixin:
 
     @property
     def guard_fields(self):
-        """Render all guard fields as HTML, for templates that render fields manually."""
-        output = []
-        for check in self._checks:
-            for name in check.get_fields():
-                output.append(str(self[name]))
-        return mark_safe('\n'.join(output))  # noqa: S308
+        """Render the guard fields installed on this form, in declaration order."""
+        return mark_safe('\n'.join(str(self[name]) for name in self._guard_field_names))  # noqa: S308
 
     @property
     def media(self):

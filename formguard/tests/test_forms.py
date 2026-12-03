@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from django import forms
 from django.core.exceptions import ImproperlyConfigured
@@ -57,7 +57,7 @@ class GuardedFormMixinTests(SimpleTestCase):
         ]
     )
     def test_inter_check_field_collision_raises(self):
-        with self.assertRaises(ImproperlyConfigured):
+        with self.assertRaisesMessage(ImproperlyConfigured, 'which is already added by DuplicateFieldCheckA'):
             SampleForm()
 
     # media aggregates widget media and check get_media()
@@ -85,6 +85,15 @@ class GuardedFormMixinTests(SimpleTestCase):
         assert 'name="fg_ia"' in html
         assert 'name="name"' not in html
         assert 'name="email"' not in html
+
+    @override_settings(FORMGUARD_CHECKS=['formguard.checks.FieldTrapCheck'])
+    def test_guard_fields_uses_installed_fields(self):
+        form = SampleForm(prefix='contact')
+        with patch.object(form._checks[0], 'get_fields') as get_fields:
+            html = form.guard_fields
+            assert 'name="contact-website"' in html
+            assert form.guard_fields == html
+            get_fields.assert_not_called()
 
     # guard_checks class attribute overrides global setting
     def test_per_form_checks(self):
@@ -185,10 +194,25 @@ class IsValidTests(SimpleTestCase):
     # is_valid raises ImproperlyConfigured when request is None
     @override_settings(FORMGUARD_CHECKS=['formguard.checks.FieldTrapCheck'])
     def test_missing_request_raises(self):
-        data = {'name': 'Alice', 'email': 'alice@example.com', 'website': ''}
+        data = {'name': 'Bot', 'email': 'bot@example.com', 'website': 'http://spam.com'}
         form = SampleForm(data)  # no request
-        with self.assertRaises(ImproperlyConfigured, msg='request=request'):
-            form.is_valid()
+        for _ in range(2):
+            with self.assertRaisesMessage(ImproperlyConfigured, 'request=request'):
+                form.is_valid()
+
+        form.request = _make_request()
+        assert form.is_valid() is False
+        assert form.guard_failures[0].reason == 'honeypot field filled'
+
+    @override_settings(FORMGUARD_CHECKS=['formguard.checks.FieldTrapCheck'])
+    def test_successful_validation_runs_checks_once(self):
+        data = {'name': 'Alice', 'email': 'alice@example.com', 'website': ''}
+        form = SampleForm(data, request=_make_request())
+        check = form._checks[0]
+        with patch.object(check, 'check', wraps=check.check) as run_check:
+            assert form.is_valid() is True
+            assert form.is_valid() is True
+            run_check.assert_called_once_with(form)
 
     # is_valid called twice only runs checks once
     @override_settings(FORMGUARD_CHECKS=['formguard.checks.FieldTrapCheck'])
